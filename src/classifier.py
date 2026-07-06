@@ -1,0 +1,80 @@
+from pathlib import Path
+
+
+class RobustBenchImageNetClassifier:
+
+    def __init__(self, model_name: str, dataset: str, threat_model: str, device: str) -> None:
+        import torch
+        from PIL import Image
+        from robustbench.utils import load_model
+        from torchvision.models import ResNet50_Weights
+
+        self.torch = torch
+        self.Image = Image
+        self.device = device
+
+        weights = ResNet50_Weights.DEFAULT
+        self.preprocess = weights.transforms()
+        self.labels = weights.meta["categories"]
+        self.label_to_index = {
+            label: index
+            for index, label in enumerate(self.labels)
+        }
+
+        self.model = load_model(
+            model_name=model_name,
+            dataset=dataset,
+            threat_model=threat_model,
+        ).to(device)
+        self.model.eval()
+
+    def predict(self, image_path: str | Path, target_class: str, top_k: int = 5) -> dict:
+        image = self.Image.open(image_path).convert("RGB")
+        input_tensor = self.preprocess(image).unsqueeze(0).to(self.device)
+
+        with self.torch.no_grad():
+            logits = self.model(input_tensor)
+            probabilities = self.torch.softmax(logits, dim=1)[0]
+
+        top_values, top_indices = probabilities.topk(top_k)
+        topk = [
+            {
+                "label": self.labels[index],
+                "confidence": float(confidence),
+                "index": int(index),
+            }
+            for confidence, index in zip(top_values.tolist(), top_indices.tolist())
+        ]
+
+        target_confidence, target_rank = self._target_metrics(probabilities, target_class)
+
+        return {
+            "top1_label": topk[0]["label"],
+            "top1_confidence": topk[0]["confidence"],
+            "topk": topk,
+            "target_confidence": target_confidence,
+            "target_rank": target_rank,
+        }
+
+    def _target_metrics(self, probabilities, target_class: str) -> tuple[float, int | None]:
+        target_index = self.label_to_index.get(target_class)
+        if target_index is None:
+            return 0.0, None
+
+        target_probability = probabilities[target_index]
+        target_confidence = float(target_probability.item())
+        target_rank = int((probabilities > target_probability).sum().item()) + 1
+
+        return target_confidence, target_rank
+
+
+def build_classifier(config: dict) -> RobustBenchImageNetClassifier:
+    classifier_config = config["classifier"]
+
+    return RobustBenchImageNetClassifier(
+        model_name=classifier_config["model_name"],
+        dataset=classifier_config["dataset"],
+        threat_model=classifier_config["threat_model"],
+        device=config["project"].get("device", "cpu"),
+    )
+
